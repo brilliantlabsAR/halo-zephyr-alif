@@ -310,12 +310,13 @@ int dphy_dw_master_setup(const struct device *dev, struct dphy_dsi_settings *phy
 	int ret = 0;
 	uint32_t i;
 
-	if (data->is_dsi_initialized) {
+	if (data->is_dsi_initialized &&
+	    (sys_read32(dsi_regs + DSI_PHY_STATUS) & DSI_PHY_STATUS_PHY_LOCK) != 0U) {
 		LOG_DBG("D-PHY Master already setup.");
 		return 0;
 	}
 
-	data->is_dsi_initialized = true;
+	data->is_dsi_initialized = false;
 
 	for (i = 0; ((i < ARRAY_SIZE(frequency_range) - 1) &&
 		     (bitrate_mbps > frequency_range[i].bitrate_in_mbps));
@@ -439,7 +440,7 @@ int dphy_dw_master_setup(const struct device *dev, struct dphy_dsi_settings *phy
 	ret = dphy_dw_config_pll(dev, phy);
 	if (ret) {
 		LOG_ERR("PLL configuration failed.");
-		return ret;
+		goto err_stop;
 	}
 
 	/* Set Base-direction of the master side D-PHY Lanes to TX. */
@@ -471,12 +472,15 @@ int dphy_dw_master_setup(const struct device *dev, struct dphy_dsi_settings *phy
 		LOG_ERR("D-PLL not locked to desired frequency. "
 			"DSI Status reg - 0x%08x",
 			sys_read32(dsi_regs + DSI_PHY_STATUS));
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
+		goto err_stop;
 	}
 
 	/* Wait for LP11 state to be driven. */
 	tmp = DSI_PHY_STATUS_STOPSTATE0LANE | DSI_PHY_STATUS_STOPSTATECLKLANE;
-	tmp = (phy->num_lanes == 2) ? DSI_PHY_STATUS_STOPSTATE1LANE : tmp;
+	if (phy->num_lanes == 2) {
+		tmp |= DSI_PHY_STATUS_STOPSTATE1LANE;
+	}
 	for (int i = 0; (i < 1000000) && (sys_read32(dsi_regs + DSI_PHY_STATUS) & tmp) != tmp;
 	     i++) {
 		k_busy_wait(1);
@@ -487,10 +491,18 @@ int dphy_dw_master_setup(const struct device *dev, struct dphy_dsi_settings *phy
 		LOG_ERR("D-PHY not locked to Stop-State. "
 			"DSI Status reg - 0x%08x",
 			sys_read32(dsi_regs + DSI_PHY_STATUS));
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
+		goto err_stop;
 	}
 
+	data->is_dsi_initialized = true;
 	return 0;
+
+err_stop:
+	sys_clear_bits(dsi_regs + DSI_PHY_RSTZ,
+		       DSI_PHY_RSTZ_PHY_RSTZ | DSI_PHY_RSTZ_PHY_SHUTDOWNZ |
+			       DSI_PHY_RSTZ_PHY_ENABLECLK);
+	return ret;
 }
 
 int dphy_dw_slave_setup(const struct device *dev, struct dphy_csi2_settings *phy)

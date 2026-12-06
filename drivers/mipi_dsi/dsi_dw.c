@@ -774,6 +774,12 @@ int dsi_dw_set_mode(const struct device *dev,
 {
 	struct dsi_dw_data *data = dev->data;
 	uintptr_t regs = DEVICE_MMIO_GET(dev);
+	int ret;
+
+	if (mode == DSI_DW_VIDEO_MODE &&
+	    (sys_read32(regs + DSI_PHY_STATUS) & DSI_PHY_STATUS_PHY_PHY_LOCK) == 0U) {
+		return -EIO;
+	}
 
 	if (mode == data->curr_mode)
 		return 0;
@@ -781,10 +787,14 @@ int dsi_dw_set_mode(const struct device *dev,
 	dsi_dw_pwr_down(regs);
 	if (mode == DSI_DW_VIDEO_MODE) {
 		/* Setup the DSI as Video mode. */
-		dsi_dw_video_mode_config(dev);
+		ret = dsi_dw_video_mode_config(dev);
+		if (ret != 0) {
+			return ret;
+		}
 	} else {
 		/* Setup the DSI as Command mode. */
 		sys_write32(DSI_MODE_CFG_CMD_MODE, regs + DSI_MODE_CFG);
+		data->curr_mode = DSI_DW_COMMAND_MODE;
 	}
 	dsi_dw_pwr_up(regs);
 	return 0;
@@ -842,13 +852,13 @@ static int dsi_dw_attach(const struct device *dev,
 	dsi_dw_pwr_down(regs);
 	ret = dw_calc_clocks(dev, mdev);
 	if (ret)
-		return ret;
+		goto err_stop;
 	dw_calc_lpcmd_time(dev, mdev);
 	dw_setup_txesc_clk(dev);
 	dw_setup_timeout(dev, mdev);
 	ret = dsi_dw_dpi_config(dev, channel, mdev);
 	if (ret)
-		return ret;
+		goto err_stop;
 	dsi_dw_packet_handler_config(dev);
 	dsi_dw_cmd_mode_config(dev);
 
@@ -880,7 +890,8 @@ static int dsi_dw_attach(const struct device *dev,
 			break;
 		default:
 			LOG_ERR("Unknown Video Pattern Mode.");
-			return -EINVAL;
+			ret = -EINVAL;
+			goto err_stop;
 		}
 	}
 
@@ -889,6 +900,11 @@ static int dsi_dw_attach(const struct device *dev,
 	dsi_dw_intr_en(regs);
 	dsi_dw_pwr_up(regs);
 	return 0;
+
+err_stop:
+	dsi_dw_intr_dis(regs);
+	dphy_dw_master_stop(config->tx_dphy);
+	return ret;
 }
 
 static int dsi_dw_detach(const struct device *dev,

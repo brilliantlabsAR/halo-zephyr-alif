@@ -80,15 +80,28 @@ static inline void hw_disable_interrupts(uintptr_t regs, uint32_t intr_mask)
  * Clearing CAM_CTRL only stops at the end of the current frame: if the sensor
  * stops (or is powered down) mid-frame that never comes and BUSY stays set,
  * so after the wait the controller is soft-reset to abort the transfer.
+ *
+ * In snapshot mode a frame in progress is left to end by itself first: the
+ * CPI then stops after the configured number of rows. Clearing CAM_CTRL
+ * mid-frame makes it run on to the sensor's own end of frame instead, and
+ * the sensor sends more rows than the buffer holds, so the CPI wrote 16 KB
+ * or more past the end of the buffer.
  */
 static void hw_cam_stop_video_capture(const struct device *dev)
 {
+	const struct video_cam_config *config = dev->config;
 	uintptr_t regs = DEVICE_MMIO_GET(dev);
 
-	sys_write32(0, regs + CAM_CTRL);
-
-	for (int i = 0; (i < 20) && (sys_read32(regs + CAM_CTRL) & CAM_CTRL_BUSY); i++) {
-		k_msleep(1);
+	if (config->capture_mode == CPI_CAPTURE_MODE_SNAPSHOT) {
+		for (int i = 0; (i < 100) && (sys_read32(regs + CAM_CTRL) & CAM_CTRL_BUSY); i++) {
+			k_msleep(1);
+		}
+		sys_write32(0, regs + CAM_CTRL);
+	} else {
+		sys_write32(0, regs + CAM_CTRL);
+		for (int i = 0; (i < 20) && (sys_read32(regs + CAM_CTRL) & CAM_CTRL_BUSY); i++) {
+			k_msleep(1);
+		}
 	}
 
 	if (sys_read32(regs + CAM_CTRL) & CAM_CTRL_BUSY) {
@@ -433,6 +446,17 @@ static int cam_stream_stop(const struct device *dev)
 		return 0;
 	}
 
+	/* Disable Interrupts. */
+	hw_disable_interrupts(regs, INTR_VSYNC | INTR_BRESP_ERR | INTR_OUTFIFO_OVERRUN |
+					    INTR_INFIFO_OVERRUN | INTR_STOP);
+
+	/*
+	 * Stop capture before the sensor; returns once the video buffer is no
+	 * longer accessed. A frame in progress needs the sensor still running
+	 * to end by itself (see hw_cam_stop_video_capture()).
+	 */
+	hw_cam_stop_video_capture(dev);
+
 	if (config->sensor) {
 		ret = video_stream_stop(config->sensor);
 		if (ret) {
@@ -447,13 +471,6 @@ static int cam_stream_stop(const struct device *dev)
 		return -EIO;
 	}
 #endif /* CONFIG_VIDEO_MIPI_CSI2_DW */
-
-	/* Disable Interrupts. */
-	hw_disable_interrupts(regs, INTR_VSYNC | INTR_BRESP_ERR | INTR_OUTFIFO_OVERRUN |
-					    INTR_INFIFO_OVERRUN | INTR_STOP);
-
-	/* Stop capture; returns once the video buffer is no longer accessed. */
-	hw_cam_stop_video_capture(dev);
 
 	/* Set the Current buffer state to NULL*/
 	data->curr_vid_buf = 0;
@@ -761,7 +778,16 @@ static void video_cam_isr(const struct device *dev)
 
 	if (int_st & err_mask) {
 		LOG_ERR("Frame Capture Error. int_st - 0x%08x", int_st);
-		is_not_corrupted_frame = false;
+		/*
+		 * Abort the transfer now instead of letting the frame run on:
+		 * once data is lost the CPI can miss where the frame ends and
+		 * write past the buffer. No STOP comes for an aborted frame,
+		 * so drop it here the same way the STOP handler does.
+		 */
+		sys_write32(CAM_CTRL_SW_RESET, regs + CAM_CTRL);
+		sys_write32(0, regs + CAM_CTRL);
+		int_st &= ~INTR_STOP;
+		data->curr_vid_buf = 0;
 #if defined(CONFIG_POLL)
 		if (data->signal) {
 			k_poll_signal_raise(data->signal, VIDEO_BUF_ERROR);

@@ -1164,15 +1164,40 @@ static ssize_t dsi_dw_transfer(const struct device *dev,
 }
 
 /* ISR Function */
+/*
+ * More error interrupts than this within one window is a storm: a link
+ * that went down while the display controller keeps sending pixels raises
+ * DPI_PLD_WR_ERR without end, and handling each one starves every thread.
+ */
+#define DSI_DW_ERR_IRQ_STORM_COUNT	50U
+#define DSI_DW_ERR_IRQ_STORM_WINDOW_MS	100U
+
 static void dsi_dw_irq(const struct device *dev)
 {
+	struct dsi_dw_data *data = dev->data;
 	uintptr_t regs = DEVICE_MMIO_GET(dev);
+	uint32_t now = k_uptime_get_32();
 	uint32_t irq_st0;
 	uint32_t irq_st1;
 	uint32_t mask;
 
 	irq_st0 = sys_read32(regs + DSI_INT_ST0);
 	irq_st1 = sys_read32(regs + DSI_INT_ST1);
+
+	if ((now - data->err_irq_window_start) > DSI_DW_ERR_IRQ_STORM_WINDOW_MS) {
+		data->err_irq_window_start = now;
+		data->err_irq_count = 0U;
+	}
+	if (++data->err_irq_count > DSI_DW_ERR_IRQ_STORM_COUNT) {
+		/* Turn the error interrupts off until the next attach, which
+		 * enables them again when it sets the link up from scratch.
+		 */
+		dsi_dw_intr_dis(regs);
+		data->err_irq_count = 0U;
+		LOG_ERR("DSI error interrupt storm (st0 0x%08x, st1 0x%08x): "
+			"error interrupts off until the next attach", irq_st0, irq_st1);
+		return;
+	}
 
 	mask = DSI_INT_0_ACK_WITH_ERR_15 | DSI_INT_0_ACK_WITH_ERR_14 |
 		DSI_INT_0_ACK_WITH_ERR_13 | DSI_INT_0_ACK_WITH_ERR_12 |
@@ -1234,6 +1259,7 @@ static int dsi_dw_init(const struct device *dev)
 {
 	const struct dsi_dw_config *config = dev->config;
 	struct dsi_dw_data *data = dev->data;
+	uintptr_t regs;
 	int ret = 0;
 
 	DEVICE_MMIO_MAP(dev, K_MEM_CACHE_NONE);
@@ -1245,6 +1271,21 @@ static int dsi_dw_init(const struct device *dev)
 		return ret;
 	}
 #endif /* DT_ANY_INST_HAS_PROP_STATUS_OKAY(clocks) */
+
+	/*
+	 * A watchdog reset resets the CPU subsystem but not the DSI host, which
+	 * can still be powered up with its error interrupts enabled and one
+	 * pending. Return it to its reset state before enabling the interrupt,
+	 * or a storm from before the reset resumes here, before the application
+	 * has armed its watchdog. Attach sets everything up again.
+	 */
+	regs = DEVICE_MMIO_GET(dev);
+	sys_write32(0U, regs + DSI_INT_MSK0);
+	sys_write32(0U, regs + DSI_INT_MSK1);
+	dsi_dw_pwr_down(regs);
+	sys_write32(0U, regs + DSI_PHY_RSTZ);
+	(void)sys_read32(regs + DSI_INT_ST0);
+	(void)sys_read32(regs + DSI_INT_ST1);
 
 	config->irq_config_func(dev);
 

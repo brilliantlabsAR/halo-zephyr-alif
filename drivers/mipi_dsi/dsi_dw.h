@@ -489,6 +489,10 @@ struct dsi_dw_data {
 	uint32_t pkt_size;
 
 	uint32_t mode_flags;
+
+	/* Error interrupts in the current storm-guard window (dsi_dw_irq). */
+	uint32_t err_irq_count;
+	uint32_t err_irq_window_start;
 };
 
 #endif /* _DSI_DW_H_ */

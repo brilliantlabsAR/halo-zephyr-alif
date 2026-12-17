@@ -30,6 +30,17 @@ int settings_file_src(struct settings_file *cf);
 /* settings saves go to a file */
 int settings_file_dst(struct settings_file *cf);
 
+struct settings_file_update {
+	const char *name;
+	const void *value;
+	size_t size;
+};
+
+/* Commit a group of settings records together. A zero-size value deletes
+ * that exact key. The file-backed destination retains all unrelated records.
+ */
+int settings_file_save_many(const struct settings_file_update *items, size_t count);
+
 void settings_mount_file_backend(struct settings_file *cf);
 
 __deprecated static inline void settings_mount_fs_backend(struct settings_file *cf)

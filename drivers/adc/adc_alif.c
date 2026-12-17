@@ -25,6 +25,11 @@ LOG_MODULE_REGISTER(ADC);
 #define ADC_CONTEXT_ENABLE_ON_COMPLETE
 #include "adc_context.h"
 
+#if defined(CONFIG_HALO_BOARD) && defined(CONFIG_ALIF_VBAT)
+#include <cmsis_core.h>
+#define HALO_VBAT_ADC DT_PHANDLE(DT_CHOSEN(zephyr_vbat), adc)
+#endif
+
 struct adc_config {
 	DEVICE_MMIO_NAMED_ROM(comp_reg);
 	DEVICE_MMIO_NAMED_ROM(analog_reg);
@@ -461,6 +466,15 @@ void adc_analog_config(const struct device *dev)
 	sys_write32(data, (comp_regs + COMP_REG2_OFFSET));
 }
 
+#ifdef HALO_VBAT_ADC
+/* Discard a completion against a retired buffer or a different channel. */
+static bool adc_slot_valid(const struct adc_data *data, uint8_t channel)
+{
+	return data->buffer && channel <= ADC_LAST_AVAILABLE_CHANNEL &&
+	       (data->channels & BIT(channel)) && channel < data->buffer_size / sizeof(uint32_t);
+}
+#endif
+
 void adc_done0_irq_handler(const struct device *dev)
 {
 	uint32_t channel_sample_reg;
@@ -473,6 +487,11 @@ void adc_done0_irq_handler(const struct device *dev)
 	/* Clearing the done0 IRQ*/
 	sys_write32(ADC_INTR_DONE0_CLEAR, regs + ADC_INTERRUPT);
 
+#ifdef HALO_VBAT_ADC
+	if (!adc_slot_valid(data, channel)) {
+		return;
+	}
+#endif
 	if (config->conv_mode == ADC_CONV_MODE_CONTINUOUS) {
 		/* storing the address to be fetched for particular channels */
 		channel_sample_reg = sample_reg + sizeof(uint32_t) * channel;
@@ -502,6 +521,12 @@ void adc_done1_irq_handler(const struct device *dev)
 	/* Clearing the done1 IRQ*/
 	sys_write32(ADC_INTR_DONE1_CLEAR, regs + ADC_INTERRUPT);
 
+#ifdef HALO_VBAT_ADC
+	if (!adc_slot_valid(data, channel)) {
+		return;
+	}
+#endif
+
 	if (config->conv_mode == ADC_CONV_MODE_SINGLE_SHOT) {
 		/* storing the address to be fetched for particular channels */
 		channel_sample_reg = sample_reg + sizeof(uint32_t) * channel;
@@ -528,6 +553,12 @@ void adc_cmpa_irq_handler(const struct device *dev)
 	/* Clearing CMPA interrupt */
 	sys_write32(ADC_INTR_COMPA_CLEAR, regs + ADC_INTERRUPT);
 
+#ifdef HALO_VBAT_ADC
+	if (!data->comparator) {
+		return;
+	}
+#endif
+
 	value = sys_read32(regs + ADC_CONTROL);
 	value &= ADC_THRSHLD_CMP_MASK_BIT;
 	value >>= ADC_SHIFT_BIT;
@@ -553,6 +584,12 @@ void adc_cmpb_irq_handler(const struct device *dev)
 
 	/* Clearing CMPB interrupt */
 	sys_write32(ADC_INTR_COMPB_CLEAR, regs + ADC_INTERRUPT);
+
+#ifdef HALO_VBAT_ADC
+	if (!data->comparator) {
+		return;
+	}
+#endif
 
 	value = sys_read32(regs + ADC_CONTROL);
 	value &= ADC_THRSHLD_CMP_MASK_BIT;
@@ -636,7 +673,49 @@ static void adc_context_on_complete(struct adc_context *ctx, int status)
 	ARG_UNUSED(status);
 
 	disable_adc(data->dev);
+#ifdef HALO_VBAT_ADC
+	data->buffer = NULL;
+	data->comparator = NULL;
+#endif
 }
+
+#ifdef HALO_VBAT_ADC
+/* The divider is already settled. Bound the entire four-conversion burst
+ * before BLE startup and on the system queue, including all repeats. */
+static int adc_read_vbat(const struct device *dev, const struct adc_sequence *sequence)
+{
+	struct adc_data *data = dev->data;
+	uintptr_t regs = DEVICE_MMIO_NAMED_GET(dev, adc_reg);
+	unsigned int key = irq_lock();
+
+	/* Retire peripheral and NVIC events before publishing the next buffer. */
+	sys_write32(ADC_INTR_DONE0_CLEAR | ADC_INTR_DONE1_CLEAR |
+		    ADC_INTR_COMPA_CLEAR | ADC_INTR_COMPB_CLEAR, regs + ADC_INTERRUPT);
+	__DSB();
+	NVIC_ClearPendingIRQ(DT_IRQ_BY_NAME(HALO_VBAT_ADC, continuous_intr, irq));
+	NVIC_ClearPendingIRQ(DT_IRQ_BY_NAME(HALO_VBAT_ADC, single_shot_intr, irq));
+	NVIC_ClearPendingIRQ(DT_IRQ_BY_NAME(HALO_VBAT_ADC, comparator_a_intr, irq));
+	NVIC_ClearPendingIRQ(DT_IRQ_BY_NAME(HALO_VBAT_ADC, comparator_b_intr, irq));
+	data->curr_cnt = 0;
+	data->buffer = sequence->buffer;
+	data->comparator = sequence->options->user_data;
+	adc_context_start_read(&data->ctx, sequence);
+	irq_unlock(key);
+
+	if (k_sem_take(&data->ctx.sync, K_MSEC(100)) == 0) {
+		return data->ctx.status;
+	}
+
+	/* A final IRQ can win the race between the timeout and irq_lock().
+	 * No interval timer is active for this synchronous request. */
+	key = irq_lock();
+	adc_mask_interrupt(regs);
+	adc_context_on_complete(&data->ctx, -ETIMEDOUT);
+	k_sem_reset(&data->ctx.sync);
+	irq_unlock(key);
+	return -ETIMEDOUT;
+}
+#endif
 
 static int adc_start_read(const struct device *dev, const struct adc_sequence *sequence)
 {
@@ -645,11 +724,9 @@ static int adc_start_read(const struct device *dev, const struct adc_sequence *s
 	int error;
 	int channel;
 
-	data->buffer = (uint32_t *)sequence->buffer;
 	data->buffer_size = sequence->buffer_size;
 	data->channels = sequence->channels;
 	data->channels_count = POPCOUNT(data->channels);
-	data->comparator = sequence->options->user_data;
 
 	adc_sequencer_msk_ch_control(regs, sequence->channels);
 
@@ -681,11 +758,31 @@ static int adc_start_read(const struct device *dev, const struct adc_sequence *s
 		return -ENOTSUP;
 	}
 
+#ifdef HALO_VBAT_ADC
+	/* Both ISRs store by hardware channel, not by packed channel count.
+	 * Reject an undersized sparse request before it can wait on an IRQ
+	 * whose destination the handler must reject. */
+	if (!sequence->buffer || (sequence->channels >> (ADC_LAST_AVAILABLE_CHANNEL + 1)) ||
+	    sequence->buffer_size / sizeof(uint32_t) < find_msb_set(sequence->channels)) {
+		return -ENOMEM;
+	}
+#endif
 	error = check_buffer_size(sequence, data->channels_count);
 	if (error) {
 		return error;
 	}
 
+#ifdef HALO_VBAT_ADC
+	if (dev == DEVICE_DT_GET(HALO_VBAT_ADC) &&
+	    DEV_CFG(dev)->conv_mode == ADC_CONV_MODE_SINGLE_SHOT &&
+	    sequence->channels == BIT(DT_PROP(DT_CHOSEN(zephyr_vbat), channel)) &&
+	    sequence->options && !sequence->options->interval_us &&
+	    !sequence->options->extra_samplings) {
+		return adc_read_vbat(dev, sequence);
+	}
+#endif
+	data->buffer = sequence->buffer;
+	data->comparator = sequence->options ? sequence->options->user_data : NULL;
 	adc_context_start_read(&data->ctx, sequence);
 
 	int result = adc_context_wait_for_completion(&data->ctx);
@@ -912,7 +1009,11 @@ static int adc_init(const struct device *dev)
 	adc_set_ch_scan_mode(dev);
 
 	/* disabling the interrupts */
+#ifdef HALO_VBAT_ADC
+	adc_mask_interrupt(regs);
+#else
 	adc_unmask_interrupt(regs);
+#endif
 
 	/* Install ISR handler. */
 	config->irq_config_func(dev);

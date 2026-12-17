@@ -211,26 +211,76 @@ static int settings_file_create_or_replace(struct fs_file_t *zfp,
 					   const char *file_name)
 {
 	struct fs_dirent entry;
+	int rc = fs_stat(file_name, &entry);
 
-	if (fs_stat(file_name, &entry) == 0) {
-		if (entry.type == FS_DIR_ENTRY_FILE) {
-			if (fs_unlink(file_name)) {
-				return -EIO;
-			}
-		} else {
+	if (rc == 0) {
+		if (entry.type != FS_DIR_ENTRY_FILE) {
 			return -EISDIR;
 		}
+		rc = fs_unlink(file_name);
+	}
+	if (rc != 0 && rc != -ENOENT) {
+		return rc;
 	}
 
 	return fs_open(zfp, file_name, FS_O_CREATE | FS_O_RDWR);
+}
+
+/* A missing record header is only EOF at the measured end of the input. */
+static int settings_file_next_checked(struct line_entry_ctx *entry, off_t end)
+{
+	int ret = settings_next_line_ctx(entry);
+
+	if (ret != 0) {
+		return ret;
+	}
+	return !entry->len || entry->seek > end || entry->len > (size_t)(end - entry->seek)
+		       ? -EBADMSG : 0;
+}
+
+/* Find the newest exact key without mistaking a partial scan for EOF. */
+static int settings_file_find_locked(struct fs_file_t *file, const char *key,
+				     struct line_entry_ctx *latest, size_t *offset, int *lines)
+{
+	struct line_entry_ctx entry = { .stor_ctx = file };
+	int ret = fs_seek(file, 0, FS_SEEK_END);
+
+	if (ret != 0) {
+		return ret;
+	}
+	off_t end = fs_tell(file);
+
+	if (end < 0) {
+		return end;
+	}
+	while (entry.seek + (off_t)entry.len < end) {
+		char name[SETTINGS_MAX_NAME_LEN + SETTINGS_EXTRA_LEN + 1];
+		size_t name_len;
+
+		ret = settings_file_next_checked(&entry, end);
+		if (ret != 0) {
+			return ret;
+		}
+		ret = settings_line_name_read(name, sizeof(name), &name_len, &entry);
+		if (ret != 0 || name_len == 0 || name_len >= sizeof(name) ||
+		    name_len >= entry.len || memchr(name, '\0', name_len)) {
+			return ret < 0 ? ret : -EBADMSG;
+		}
+		name[name_len] = '\0';
+		if (strcmp(name, key) == 0) {
+			*latest = entry;
+			*offset = name_len + 1;
+		}
+		++*lines;
+	}
+	return 0;
 }
 
 /*
  * Try to compress configuration file by keeping unique names only.
  */
 static int settings_file_save_and_compress(struct settings_file *cf,
-			   const char *name, const char *value,
-			   size_t val_len)
+					   const struct settings_file_update *items, size_t count)
 {
 	int rc, rc2;
 	struct fs_file_t rf;
@@ -252,39 +302,51 @@ static int settings_file_save_and_compress(struct settings_file *cf,
 
 	int copy;
 	int lines;
-	size_t new_name_len;
 	size_t val1_off;
+	off_t end;
 
 	fs_file_t_init(&rf);
 	fs_file_t_init(&wf);
 
-	if (fs_open(&rf, cf->cf_name, FS_O_CREATE | FS_O_RDWR) != 0) {
-		return -ENOEXEC;
+	rc = fs_open(&rf, cf->cf_name, FS_O_CREATE | FS_O_RDWR);
+	if (rc != 0) {
+		return rc;
+	}
+
+	rc = fs_seek(&rf, 0, FS_SEEK_END);
+	if (rc == 0) {
+		end = fs_tell(&rf);
+		if (end < 0) {
+			rc = end;
+		}
+	}
+	if (rc != 0) {
+		(void)fs_close(&rf);
+		return rc;
 	}
 
 	settings_tmpfile(tmp_file, cf->cf_name, ".cmp");
 
-	if (settings_file_create_or_replace(&wf, tmp_file)) {
-		fs_close(&rf);
-		return -ENOEXEC;
+	rc = settings_file_create_or_replace(&wf, tmp_file);
+	if (rc != 0) {
+		(void)fs_close(&rf);
+		return rc;
 	}
 
 	lines = 0;
-	new_name_len = strlen(name);
 
-	while (1) {
-		rc = settings_next_line_ctx(&loc1);
-
-		if (rc || loc1.len == 0) {
-			/* try to amend new value to the compressed file */
-			break;
+	while (loc1.seek + (off_t)loc1.len < end) {
+		rc = settings_file_next_checked(&loc1, end);
+		if (rc != 0) {
+			goto close_files;
 		}
 
 		rc = settings_line_name_read(name1, sizeof(name1), &val1_off,
 					     &loc1);
-		if (rc) {
-			/* try to process next line */
-			continue;
+		if (rc != 0 || val1_off == 0 || val1_off >= loc1.len ||
+		    memchr(name1, '\0', val1_off)) {
+			rc = rc < 0 ? rc : -EBADMSG;
+			goto close_files;
 		}
 
 		if (val1_off + 1 == loc1.len) {
@@ -294,35 +356,37 @@ static int settings_file_save_and_compress(struct settings_file *cf,
 			continue;
 		}
 
-		/* avoid copping value which will be overwritten by new value*/
-		if ((val1_off == new_name_len) &&
-		    !memcmp(name1, name, val1_off)) {
+		copy = 1;
+		for (size_t i = 0; i < count; i++) {
+			if (strlen(items[i].name) == val1_off &&
+			    memcmp(name1, items[i].name, val1_off) == 0) {
+				copy = 0;
+				break;
+			}
+		}
+		if (!copy) {
 			continue;
 		}
 
 		loc2 = loc1;
-
-		copy = 1;
-		while (1) {
+		while (loc2.seek + (off_t)loc2.len < end) {
 			size_t val2_off;
 
-			rc = settings_next_line_ctx(&loc2);
-
-			if (rc || loc2.len == 0) {
-				/* try to amend new value to */
-				/* the compressed file */
-				break;
+			rc = settings_file_next_checked(&loc2, end);
+			if (rc != 0) {
+				goto close_files;
 			}
 
 			rc = settings_line_name_read(name2, sizeof(name2),
 						     &val2_off, &loc2);
-			if (rc) {
-				/* try to process next line */
-				continue;
+			if (rc != 0 || val2_off == 0 || val2_off >= loc2.len ||
+			    memchr(name2, '\0', val2_off)) {
+				rc = rc < 0 ? rc : -EBADMSG;
+				goto close_files;
 			}
 			if ((val1_off == val2_off) &&
 			    !memcmp(name1, name2, val1_off)) {
-				copy = 0; /* newer version doesn't exist */
+				copy = 0; /* A newer record already supersedes this one. */
 				break;
 			}
 		}
@@ -334,43 +398,39 @@ static int settings_file_save_and_compress(struct settings_file *cf,
 		loc2.len += 2;
 		loc2.seek -= 2;
 		rc = settings_line_entry_copy(&loc3, 0, &loc2, 0, loc2.len);
-		if (rc) {
-			/* compressed file might be corrupted */
-			goto end_rolback;
+		if (rc != 0) {
+			goto close_files;
 		}
 
 		lines++;
 	}
 
-	/* at last store the new value */
-	rc = settings_line_write(name, value, val_len, 0, &loc3);
-	if (rc) {
-		/* compressed file might be corrupted */
-		goto end_rolback;
-	}
-
-	rc = fs_close(&wf);
-	rc2 = fs_close(&rf);
-	if (rc == 0 && rc2 == 0) {
-		if (fs_rename(tmp_file, cf->cf_name)) {
-			return -ENOENT;
+	for (size_t i = 0; i < count; i++) {
+		rc = settings_line_write(items[i].name, items[i].value, items[i].size, 0, &loc3);
+		if (rc != 0) {
+			break;
 		}
-		cf->cf_lines = lines + 1;
-	} else {
-		rc = -EIO;
+		lines++;
 	}
-	/*
-	 * XXX at settings_file_load(), look for .cmp if actual file does not
-	 * exist.
-	 */
-	return 0;
-end_rolback:
-	(void)fs_close(&wf);
-	if (fs_close(&rf) == 0) {
-		(void)fs_unlink(tmp_file);
-	}
-	return -EIO;
 
+close_files:
+	rc2 = fs_close(&wf);
+	if (rc == 0) {
+		rc = rc2;
+	}
+	rc2 = fs_close(&rf);
+	if (rc == 0) {
+		rc = rc2;
+	}
+	if (rc == 0) {
+		rc = fs_rename(tmp_file, cf->cf_name);
+	}
+	if (rc != 0) {
+		(void)fs_unlink(tmp_file);
+		return rc;
+	}
+	cf->cf_lines = lines;
+	return 0;
 }
 
 static int settings_file_save_priv(struct settings_store *cs, const char *name,
@@ -393,8 +453,9 @@ static int settings_file_save_priv(struct settings_store *cs, const char *name,
 		 * Compress before config file size exceeds
 		 * the max number of lines.
 		 */
-		return settings_file_save_and_compress(cf, name, value,
-						       val_len);
+		const struct settings_file_update item = {name, value, val_len};
+
+		return settings_file_save_and_compress(cf, &item, 1);
 	}
 
 	/*
@@ -404,17 +465,26 @@ static int settings_file_save_priv(struct settings_store *cs, const char *name,
 	if (rc == 0) {
 		rc = fs_seek(&file, 0, FS_SEEK_END);
 		if (rc == 0) {
-			entry_ctx.stor_ctx = &file;
-			rc = settings_line_write(name, value, val_len, 0,
-						  (void *)&entry_ctx);
-			if (rc == 0) {
-				cf->cf_lines++;
+			off_t start = fs_tell(&file);
+
+			if (start < 0) {
+				rc = start;
+			} else {
+				entry_ctx.stor_ctx = &file;
+				rc = settings_line_write(name, value, val_len, 0, &entry_ctx);
+				/* A short append can poison all subsequent reads. */
+				if (rc && fs_truncate(&file, start) != 0) {
+					LOG_ERR("Could not roll back incomplete setting");
+				}
 			}
 		}
 
 		rc2 = fs_close(&file);
 		if (rc == 0) {
 			rc = rc2;
+			if (rc == 0) {
+				cf->cf_lines++;
+			}
 		}
 	}
 
@@ -422,30 +492,173 @@ static int settings_file_save_priv(struct settings_store *cs, const char *name,
 }
 
 
+/* The file is open until the last value has been compared and verified. */
+static int settings_file_compare(const char *value, size_t size,
+				 struct line_entry_ctx *entry, size_t value_offset, bool *same)
+{
+	char chunk[16];
+
+	*same = false;
+	for (size_t compared = 0; compared < size;) {
+		size_t want = MIN(sizeof(chunk), size - compared);
+		size_t got;
+		int ret = settings_line_val_read(value_offset, compared, chunk, want, &got, entry);
+
+		if (ret != 0 || got != want) {
+			return ret != 0 ? ret : -EIO;
+		}
+		if (memcmp(value + compared, chunk, want) != 0) {
+			return 0;
+		}
+		compared += got;
+	}
+	*same = true;
+	return 0;
+}
+
+static bool settings_file_valid_name(const char *name)
+{
+	return name && name[0] != '\0' && !strchr(name, '=') &&
+	       strlen(name) < SETTINGS_MAX_NAME_LEN + SETTINGS_EXTRA_LEN;
+}
+
 /*
- * Called to save configuration.
+ * Called to save configuration. Duplicate suppression may succeed only after
+ * checking the newest record and closing the file without an I/O error.
  */
 static int settings_file_save(struct settings_store *cs, const char *name,
 			      const char *value, size_t val_len)
 {
-	struct settings_line_dup_check_arg cdca;
+	struct settings_file *cf = CONTAINER_OF(cs, struct settings_file, cf_store);
+	struct fs_file_t file;
+	struct line_entry_ctx latest = {0};
+	size_t offset = 0;
+	int lines = 0;
+	bool same = false;
 
-	if (val_len > 0 && value == NULL) {
+	if (!settings_file_valid_name(name) || (val_len > 0 && value == NULL)) {
 		return -EINVAL;
 	}
+	fs_file_t_init(&file);
+	int rc = fs_open(&file, cf->cf_name, FS_O_READ);
 
-	/*
-	 * Check if we're writing the same value again.
-	 */
-	cdca.name = name;
-	cdca.val = (char *)value;
-	cdca.is_dup = 0;
-	cdca.val_len = val_len;
-	settings_file_load_priv(cs, settings_line_dup_check_cb, &cdca, false);
-	if (cdca.is_dup == 1) {
-		return 0;
+	if (rc == 0) {
+		rc = settings_file_find_locked(&file, name, &latest, &offset, &lines);
+		if (rc == 0 && latest.len != 0 && latest.len - offset == val_len) {
+			rc = settings_file_compare(value, val_len, &latest, offset, &same);
+		}
+		int close_rc = fs_close(&file);
+
+		if (rc == 0) {
+			rc = close_rc;
+		}
+	} else if (rc == -ENOENT) {
+		rc = 0;
 	}
-	return settings_file_save_priv(cs, name, value, val_len);
+	if (rc != 0) {
+		return rc;
+	}
+	cf->cf_lines = lines;
+	return same ? 0 : settings_file_save_priv(cs, name, value, val_len);
+}
+
+extern struct k_mutex settings_lock;
+
+static struct settings_file *settings_file_destination(void)
+{
+	struct settings_store *store = settings_save_dst;
+
+	return store && store->cs_itf == &settings_file_itf
+		       ? CONTAINER_OF(store, struct settings_file, cf_store) : NULL;
+}
+
+int settings_file_save_many(const struct settings_file_update *items, size_t count)
+{
+	if (items == NULL || count == 0) {
+		return -EINVAL;
+	}
+	for (size_t i = 0; i < count; i++) {
+		const struct settings_file_update *item = &items[i];
+
+		if (!settings_file_valid_name(item->name) || item->size > SETTINGS_MAX_VAL_LEN ||
+		    (item->size != 0 && !item->value)) {
+			return -EINVAL;
+		}
+	}
+
+	int ret = k_mutex_lock(&settings_lock, K_MSEC(500));
+
+	if (ret != 0) {
+		return ret;
+	}
+	struct settings_file *cf = settings_file_destination();
+
+	ret = cf ? settings_file_save_and_compress(cf, items, count) : -ENODEV;
+	k_mutex_unlock(&settings_lock);
+	return ret;
+}
+
+static int settings_file_read_locked(struct settings_file *cf, const char *key,
+				     void *value, size_t capacity, size_t *length)
+{
+	struct fs_file_t file;
+	struct line_entry_ctx latest = {0};
+	size_t offset = 0;
+	size_t bytes;
+	int lines = 0;
+	int ret;
+	int close_ret;
+	bool absent = false;
+
+	fs_file_t_init(&file);
+	ret = fs_open(&file, cf->cf_name, FS_O_READ);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = settings_file_find_locked(&file, key, &latest, &offset, &lines);
+	if (ret != 0) {
+		goto close;
+	}
+
+	if (latest.len <= offset) {
+		absent = true;
+		ret = -ENOENT;
+		goto close;
+	}
+	bytes = latest.len - offset;
+	if (bytes > capacity) {
+		ret = -ENOSPC;
+		goto close;
+	}
+	ret = settings_line_val_read(offset, 0, value, bytes, length, &latest);
+	if (ret == 0 && *length != bytes) {
+		ret = -EIO;
+	}
+
+close:
+	close_ret = fs_close(&file);
+	if ((ret == 0 || absent) && close_ret != 0) {
+		ret = close_ret;
+		absent = false;
+	}
+	return ret == -ENOENT && !absent ? -EIO : ret;
+}
+
+int settings_file_read_value(const char *key, void *value, size_t capacity, size_t *length)
+{
+	if (!key || !value || !length) {
+		return -EINVAL;
+	}
+	int ret = k_mutex_lock(&settings_lock, K_MSEC(500));
+
+	if (ret != 0) {
+		return ret;
+	}
+	struct settings_file *cf = settings_file_destination();
+
+	ret = cf ? settings_file_read_locked(cf, key, value, capacity, length) : -ENODEV;
+	k_mutex_unlock(&settings_lock);
+	return ret;
 }
 
 static int read_handler(void *ctx, off_t off, char *buf, size_t *len)
@@ -501,11 +714,9 @@ static int write_handler(void *ctx, off_t off, char const *buf, size_t len)
 	rc = fs_seek(file, 0, FS_SEEK_END);
 
 	if (rc == 0) {
-		rc = fs_write(file, buf, len);
+		ssize_t written = fs_write(file, buf, len);
 
-		if (rc > 0) {
-			rc = 0;
-		}
+		rc = written < 0 ? written : ((size_t)written == len ? 0 : -EIO);
 	}
 
 	return rc;

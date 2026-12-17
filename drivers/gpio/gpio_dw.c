@@ -313,6 +313,9 @@ static int gpio_dw_port_get_raw(const struct device *port, uint32_t *value)
 	return 0;
 }
 
+/* Halo's VBAT divider and display VPOS share one data register.
+ * Keep each port update indivisible on this single-core target.
+ */
 static int gpio_dw_port_set_masked_raw(const struct device *port,
 				       uint32_t mask, uint32_t value)
 {
@@ -321,43 +324,29 @@ static int gpio_dw_port_set_masked_raw(const struct device *port,
 	uint32_t port_base_addr = context->base_addr;
 	uint32_t data_port = dw_get_data_port(port_base_addr);
 	uint32_t pins;
+#ifdef CONFIG_HALO_BOARD
+	unsigned int key = irq_lock();
+#endif
 
 	pins = dw_read(base_addr, data_port);
 	pins = (pins & ~mask) | (mask & value);
 	dw_write(base_addr, data_port, pins);
+#ifdef CONFIG_HALO_BOARD
+	irq_unlock(key);
+#endif
 
 	return 0;
 }
 
 static int gpio_dw_port_set_bits_raw(const struct device *port, uint32_t mask)
 {
-	struct gpio_dw_runtime *context = port->data;
-	uint32_t base_addr = dw_base_to_block_base(context->base_addr);
-	uint32_t port_base_addr = context->base_addr;
-	uint32_t data_port = dw_get_data_port(port_base_addr);
-	uint32_t pins;
-
-	pins = dw_read(base_addr, data_port);
-	pins |= mask;
-	dw_write(base_addr, data_port, pins);
-
-	return 0;
+	return gpio_dw_port_set_masked_raw(port, mask, mask);
 }
 
 static int gpio_dw_port_clear_bits_raw(const struct device *port,
 				       uint32_t mask)
 {
-	struct gpio_dw_runtime *context = port->data;
-	uint32_t base_addr = dw_base_to_block_base(context->base_addr);
-	uint32_t port_base_addr = context->base_addr;
-	uint32_t data_port = dw_get_data_port(port_base_addr);
-	uint32_t pins;
-
-	pins = dw_read(base_addr, data_port);
-	pins &= ~mask;
-	dw_write(base_addr, data_port, pins);
-
-	return 0;
+	return gpio_dw_port_set_masked_raw(port, mask, 0);
 }
 
 static int gpio_dw_port_toggle_bits(const struct device *port, uint32_t mask)
@@ -367,10 +356,16 @@ static int gpio_dw_port_toggle_bits(const struct device *port, uint32_t mask)
 	uint32_t port_base_addr = context->base_addr;
 	uint32_t data_port = dw_get_data_port(port_base_addr);
 	uint32_t pins;
+#ifdef CONFIG_HALO_BOARD
+	unsigned int key = irq_lock();
+#endif
 
 	pins = dw_read(base_addr, data_port);
 	pins ^= mask;
 	dw_write(base_addr, data_port, pins);
+#ifdef CONFIG_HALO_BOARD
+	irq_unlock(key);
+#endif
 
 	return 0;
 }

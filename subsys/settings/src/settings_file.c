@@ -404,17 +404,26 @@ static int settings_file_save_priv(struct settings_store *cs, const char *name,
 	if (rc == 0) {
 		rc = fs_seek(&file, 0, FS_SEEK_END);
 		if (rc == 0) {
-			entry_ctx.stor_ctx = &file;
-			rc = settings_line_write(name, value, val_len, 0,
-						  (void *)&entry_ctx);
-			if (rc == 0) {
-				cf->cf_lines++;
+			off_t start = fs_tell(&file);
+
+			if (start < 0) {
+				rc = start;
+			} else {
+				entry_ctx.stor_ctx = &file;
+				rc = settings_line_write(name, value, val_len, 0, &entry_ctx);
+				/* A short append can poison all subsequent reads. */
+				if (rc && fs_truncate(&file, start) != 0) {
+					LOG_ERR("Could not roll back incomplete setting");
+				}
 			}
 		}
 
 		rc2 = fs_close(&file);
 		if (rc == 0) {
 			rc = rc2;
+			if (rc == 0) {
+				cf->cf_lines++;
+			}
 		}
 	}
 
@@ -501,11 +510,9 @@ static int write_handler(void *ctx, off_t off, char const *buf, size_t len)
 	rc = fs_seek(file, 0, FS_SEEK_END);
 
 	if (rc == 0) {
-		rc = fs_write(file, buf, len);
+		ssize_t written = fs_write(file, buf, len);
 
-		if (rc > 0) {
-			rc = 0;
-		}
+		rc = written < 0 ? written : ((size_t)written == len ? 0 : -EIO);
 	}
 
 	return rc;

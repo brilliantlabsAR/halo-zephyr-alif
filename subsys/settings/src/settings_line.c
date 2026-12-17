@@ -69,6 +69,9 @@ int settings_line_write(const char *name, const char *value, size_t val_len,
 	rem %= wbs;
 
 	rc = settings_io_cb.write_cb(cb_arg, w_loc, name, w_size);
+	if (rc != 0) {
+		return -EIO;
+	}
 	w_loc += w_size;
 	name += w_size;
 	w_size = rem;
@@ -285,6 +288,9 @@ int settings_line_entry_copy(void *dst_ctx, off_t dst_off, void *src_ctx,
 		rc = settings_io_cb.read_cb(src_ctx, src_off, buf, &chunk_size);
 		if (rc) {
 			break;
+		}
+		if (chunk_size == 0) {
+			return -EIO;
 		}
 
 		size_t write_size = chunk_size;

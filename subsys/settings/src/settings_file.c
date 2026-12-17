@@ -516,6 +516,12 @@ static int settings_file_compare(const char *value, size_t size,
 	return 0;
 }
 
+static bool settings_file_valid_name(const char *name)
+{
+	return name && name[0] != '\0' && !strchr(name, '=') &&
+	       strlen(name) < SETTINGS_MAX_NAME_LEN + SETTINGS_EXTRA_LEN;
+}
+
 /*
  * Called to save configuration. Duplicate suppression may succeed only after
  * checking the newest record and closing the file without an I/O error.
@@ -530,7 +536,7 @@ static int settings_file_save(struct settings_store *cs, const char *name,
 	int lines = 0;
 	bool same = false;
 
-	if (!name || (val_len > 0 && value == NULL)) {
+	if (!settings_file_valid_name(name) || (val_len > 0 && value == NULL)) {
 		return -EINVAL;
 	}
 	fs_file_t_init(&file);
@@ -574,9 +580,7 @@ int settings_file_save_many(const struct settings_file_update *items, size_t cou
 	for (size_t i = 0; i < count; i++) {
 		const struct settings_file_update *item = &items[i];
 
-		if (!item->name || item->name[0] == '\0' ||
-		    strlen(item->name) >= SETTINGS_MAX_NAME_LEN + SETTINGS_EXTRA_LEN ||
-		    strchr(item->name, '=') || item->size > SETTINGS_MAX_VAL_LEN ||
+		if (!settings_file_valid_name(item->name) || item->size > SETTINGS_MAX_VAL_LEN ||
 		    (item->size != 0 && !item->value)) {
 			return -EINVAL;
 		}
